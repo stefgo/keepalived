@@ -93,6 +93,8 @@ Notes:
   volume in `compose.yaml`). `enable_script_security` is set: the file and
   its directories must be owned by root and must not be writable by anyone
   else, otherwise keepalived disables the script.
+- [`samples/`](samples/README.md) contains check scripts for the DNS and
+  LDAP/LDAPS services of a Samba AD domain controller and for AdGuard Home.
 
 ### Notify scripts
 
