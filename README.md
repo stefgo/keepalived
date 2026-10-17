@@ -93,6 +93,8 @@ Notes:
   volume in `compose.yaml`). `enable_script_security` is set: the file and
   its directories must be owned by root and must not be writable by anyone
   else, otherwise keepalived disables the script.
+- [`samples/`](samples/README.md) contains check scripts for the DNS and
+  LDAP/LDAPS services of a Samba AD domain controller and for AdGuard Home.
 
 ### Notify scripts
 
@@ -178,4 +180,64 @@ Additional arguments are passed on to keepalived, e.g.
 `command: ["--log-detail"]` in `compose.yaml`.
 
 The health check reports healthy while the keepalived parent process and its
-VRRP child are running. It does not say whether the host is currently master.
+VRRP child are running. It does not say whether the host is currently master;
+`status` (below) does.
+
+### Test check scripts
+
+`check` runs every `VRRP_SCRIPT_<n>` once, the way keepalived does: as its
+user, with its timeout (without `TIMEOUT`, keepalived stops a script after one
+interval), and after the same permission check as `enable_script_security`.
+Inside the running container, or before the start with the volumes of
+`compose.yaml`:
+
+```sh
+docker compose exec keepalived entrypoint.sh check
+docker compose run --rm keepalived check
+```
+
+```
+chk_samba_dns        OK    0.05s (timeout 4s)
+chk_adguard_dns      OK    0.03s (timeout 4s)
+chk_samba_ldap       FAIL  exit 1 after 0.31s (timeout 7s)
+    $ /etc/keepalived/scripts/check-ldap-samba.sh
+    check-ldap-samba: ...
+```
+
+For a failed script, the command and the first lines of its output follow. A
+script that keepalived would disable shows the reason, e.g.
+`insecure, keepalived disables it: /etc/keepalived/scripts is writable by
+others`. The exit code is 0 if every script succeeds, otherwise 1. `check`
+only works with the `VRRP_*` variables, not with a mounted configuration file.
+
+### Show the current state
+
+`status` asks the running keepalived for its state (`SIGUSR1`) and shows for
+every instance the state, the configured and the effective priority, and the
+result of its check scripts as keepalived itself sees it:
+
+```sh
+docker compose exec keepalived entrypoint.sh status
+```
+
+```
+SAMBA-AD-DNS         BACKUP  priority 150, effective 90
+  chk_samba_dns      BAD     weight -60
+ADGUARD-DNS          MASTER  priority 150, effective 150
+  chk_adguard_dns    GOOD    weight -60
+```
+
+A script without `WEIGHT` shows `FAULT on failure` instead of its weight.
+`status` also works with a mounted configuration file.
+
+To try a failover without stopping a service, a check that is controlled by
+a file can temporarily take the place of the real one:
+
+```sh
+VRRP_SCRIPT_1_SCRIPT=/bin/sh -c '! test -e /tmp/fail'
+```
+
+```sh
+docker compose exec keepalived touch /tmp/fail   # check fails
+docker compose exec keepalived rm /tmp/fail      # check succeeds again
+```
