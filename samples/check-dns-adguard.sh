@@ -12,7 +12,7 @@
 set -uf
 
 server=${1:-127.0.0.1}
-port=${2:-5300}
+port=${2:-53}
 name=${3:-example.com}
 
 answer=$(nslookup -type=A -port="$port" -timeout=2 -retry=1 "$name" "$server" 2>&1)
