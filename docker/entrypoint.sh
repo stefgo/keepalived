@@ -2,6 +2,11 @@
 # Generates /run/keepalived.conf from VRRP_* environment variables and starts
 # keepalived with the VRRP subsystem only. A keepalived.conf mounted at
 # /etc/keepalived/keepalived.conf takes precedence over the generated one.
+#
+# Modes instead of starting keepalived:
+#   config  print the effective configuration
+#   check   run every vrrp_script once and report the result
+#   status  print state, priorities and script status of the running keepalived
 set -euf
 
 CUSTOM_CONF=/etc/keepalived/keepalived.conf
@@ -280,7 +285,190 @@ generate() {
   done
 }
 
+# uptime_cs -> time since boot in hundredths of a second
+uptime_cs() { awk '{ printf "%d", $1 * 100 }' /proc/uptime; }
+
+# insecure_path FILE -> why enable_script_security rejects FILE (empty if
+# not). Same rules as keepalived: the file and every directory above it must
+# be owned by root and must not be writable by others, nor by a group other
+# than root; directories with the sticky bit are exempt from the latter.
+insecure_path() {
+  _p=$(realpath "$1")
+  while :; do
+    _s=$(stat -c '%u %g %A' "$_p")
+    _uid=${_s%% *}
+    _s=${_s#* }
+    _gid=${_s%% *}
+    _mode=${_s#* }
+    if [ "$_uid" != 0 ]; then
+      echo "$_p is not owned by root"
+      return
+    fi
+    case "$_mode" in
+      d????????[tT]) ;;
+      ????????w?)
+        echo "$_p is writable by others"
+        return
+        ;;
+      ?????w????)
+        if [ "$_gid" != 0 ]; then
+          echo "$_p is writable by its group, which is not root"
+          return
+        fi
+        ;;
+    esac
+    [ "$_p" = / ] && return
+    _p=$(dirname "$_p")
+  done
+}
+
+# report NAME RESULT DETAIL
+report() { printf '%-20s %-5s %s\n' "$1" "$2" "$3"; }
+
+# check_script N -> runs vrrp_script N once the way keepalived does
+check_script() {
+  n=$1
+  name=$(script "$n" NAME "chk_$n")
+  cmd=$(script "$n" SCRIPT)
+  interval=$(script "$n" INTERVAL 2)
+  # Without a timeout keepalived stops the script after one interval
+  timeout=$(script "$n" TIMEOUT "$interval")
+  user=$(script "$n" USER "${KEEPALIVED_SCRIPT_USER:-root}")
+  user=${user%% *}
+
+  prog=${cmd%% *}
+  case "$prog" in
+    /*) path=$prog ;;
+    *) path=$(command -v "$prog" || true) ;;
+  esac
+  if [ -z "$path" ] || [ ! -e "$path" ]; then
+    report "$name" FAIL "'$prog' does not exist"
+    return 1
+  fi
+  problem=$(insecure_path "$path")
+  if [ -n "$problem" ]; then
+    report "$name" FAIL "insecure, keepalived disables it: $problem"
+    return 1
+  fi
+  # shellcheck disable=SC2016
+  if ! su -s /bin/sh "$user" -c 'test -x "$1"' sh "$path" 2>/dev/null; then
+    report "$name" FAIL "'$path' is not executable for user $user"
+    return 1
+  fi
+
+  start=$(uptime_cs)
+  # The exit code comes as the last line, so the subshell waits for the
+  # script itself and its "Terminated" for a killed script lands in the
+  # captured output instead of the terminal
+  out=$(
+    exec 2>&1
+    if timeout "$timeout" su -s /bin/sh "$user" -c "$cmd"; then
+      echo 0
+    else
+      echo "$?"
+    fi
+  )
+  rc=${out##*[!0-9]}
+  out=$(printf '%s' "${out%"$rc"}" | grep -v '^Terminated$' || true)
+  elapsed=$(($(uptime_cs) - start))
+  elapsed=$(printf '%d.%02ds' $((elapsed / 100)) $((elapsed % 100)))
+
+  if [ "$rc" -eq 0 ]; then
+    report "$name" OK "$elapsed (timeout ${timeout}s)"
+  elif [ "$rc" -eq 143 ]; then
+    report "$name" FAIL "timed out after ${timeout}s"
+  else
+    report "$name" FAIL "exit $rc after $elapsed (timeout ${timeout}s)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "    \$ $cmd"
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | head -n 5 | sed 's/^/    /'
+    fi
+    return 1
+  fi
+}
+
+# Runs every vrrp_script once and exits with 1 if one of them fails
+check_scripts() {
+  if [ "$SCRIPT_COUNT" -eq 0 ]; then
+    log "no vrrp_script configured"
+    exit "$1"
+  fi
+  failed=$1
+  i=1
+  while [ "$i" -le "$SCRIPT_COUNT" ]; do
+    check_script "$i" || failed=1
+    i=$((i + 1))
+  done
+  exit "$failed"
+}
+
+# Asks the running keepalived for its state and prints instances and scripts
+show_status() {
+  [ "$(cat /proc/1/comm 2>/dev/null)" = keepalived ] \
+    || die "status needs the running keepalived; use: docker compose exec keepalived entrypoint.sh status"
+  data=/tmp/keepalived.data
+  rm -f "$data"
+  kill -USR1 1
+  # The VRRP child writes the file; the sections needed here are complete
+  # once the following one has started
+  i=0
+  until grep -q '^------< Interfaces >' "$data" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -le 50 ] || die "keepalived did not write $data"
+    sleep 0.1
+  done
+  awk '
+    function value(v) { v = $0; sub(/^[^=]*= /, "", v); return v }
+    /^------< / { section = $0; tracking = 0; next }
+    section ~ /VRRP Topology/ {
+      if (/^ VRRP Instance = /) { inst = value(); order[++n] = inst; tracking = 0 }
+      else if (/^   State = /) state[inst] = value()
+      else if (/^   Priority = /) prio[inst] = value()
+      else if (/^   Effective priority = /) eff[inst] = value()
+      else if (/^   Tracked scripts :/) tracking = 1
+      else if (tracking && /^     /) { scripts[inst] = scripts[inst] " " $1; weight[inst, $1] = $3 }
+      else tracking = 0
+    }
+    section ~ /VRRP Scripts/ {
+      if (/^ VRRP Script = /) script = value()
+      else if (/^   Status = /) status[script] = value()
+      else if (/^   Insecure = yes/) insecure[script] = 1
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        inst = order[i]
+        printf "%-20s %-7s priority %s, effective %s\n", inst, state[inst], prio[inst], eff[inst]
+        k = split(scripts[inst], list, " ")
+        for (j = 1; j <= k; j++) {
+          s = list[j]
+          effect = weight[inst, s] == 0 ? "FAULT on failure" : "weight " weight[inst, s]
+          printf "  %-18s %-7s %s%s\n", s, status[s], effect, insecure[s] ? ", insecure" : ""
+        }
+      }
+    }
+  ' "$data"
+}
+
+MODE=${1:-}
+
+if [ "$MODE" = status ]; then
+  show_status
+  exit 0
+fi
+
+case "$MODE" in
+  config | check)
+    # Also called through docker compose exec; the file of the running
+    # keepalived stays untouched
+    GENERATED_CONF=$(mktemp)
+    trap 'rm -f "$GENERATED_CONF"' EXIT
+    ;;
+esac
+
 if [ -f "$CUSTOM_CONF" ]; then
+  [ "$MODE" != check ] || die "check only works with the VRRP_* variables, not with a mounted $CUSTOM_CONF"
   log "using mounted $CUSTOM_CONF, VRRP_* variables are ignored"
   CONF=$CUSTOM_CONF
 else
@@ -298,10 +486,18 @@ else
   log "generated $CONF with $INSTANCE_COUNT VRRP instance(s) and $SCRIPT_COUNT vrrp_script(s)"
 fi
 
-keepalived --config-test --use-file "$CONF" \
-  || die "keepalived rejected $CONF"
+if ! keepalived --config-test --use-file "$CONF"; then
+  [ "$MODE" = check ] || die "keepalived rejected $CONF"
+  # Run the scripts anyway, they show the reason in more detail
+  log "ERROR: keepalived rejected the configuration"
+  check_scripts 1
+fi
 
-if [ "${1:-}" = "config" ]; then
+if [ "$MODE" = check ]; then
+  check_scripts 0
+fi
+
+if [ "$MODE" = config ]; then
   # Print the effective configuration without the password and exit
   sed 's/\(auth_pass\) .*/\1 ********/' "$CONF"
   exit 0

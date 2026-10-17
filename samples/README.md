@@ -100,8 +100,12 @@ test the peer and always succeed.
   `ldap:3268 ldaps:3269`.
 - The LDAP search needs no credentials and works with
   `ldap server require strong auth = yes` as well.
-- Test a script by hand inside the running container:
+- Test the configured scripts inside the running container, including the
+  permission check of `enable_script_security`:
 
     ```sh
-    docker compose exec keepalived /etc/keepalived/scripts/check-ldap-samba.sh; echo $?
+    docker compose exec keepalived entrypoint.sh check
     ```
+
+    `entrypoint.sh status` shows how keepalived itself currently rates them,
+    see [Test check scripts](../README.md#test-check-scripts).
