@@ -1,9 +1,0 @@
-{
-  // Updates of the actions and the base image, and security updates. See
-  // https://github.com/stefgo/renovate-config.
-  //
-  // No workflow runs on a pull request here, and Renovate merges only what a
-  // check has passed: its pull requests are proposed and merged by hand. They
-  // show in the Dependency Overview of renovate-config.
-  extends: ["github>stefgo/renovate-config"],
-}
