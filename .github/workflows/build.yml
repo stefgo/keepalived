@@ -1,3 +1,6 @@
+# Builds and publishes the image. Each architecture is built and tested on a
+# native runner; nothing is tagged until both have passed the smoke test, so a
+# broken Alpine or keepalived update never reaches latest.
 name: Build and publish image
 
 on:
@@ -5,25 +8,39 @@ on:
     branches: [main]
     paths:
       - docker/**
+      - tests/**
       - .github/workflows/build.yml
   schedule:
     # Weekly rebuild to pick up Alpine and keepalived updates
     - cron: "0 3 * * 1"
   workflow_dispatch:
 
+# Two runs at once could tag latest in the wrong order
+concurrency:
+  group: build
+  cancel-in-progress: false
+
 env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  # Pushed by digest and without a tag: tagging is the business of publish
   build:
-    runs-on: ubuntu-latest
+    name: Build and test
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4
 
       - uses: docker/setup-buildx-action@v4
 
@@ -33,21 +50,73 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Tags are attached by the publish job; here only the labels are needed
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=raw,value=latest
-            type=raw,value={{date 'YYYYMMDD'}}
 
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: docker
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           pull: true
           no-cache: true
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Smoke test
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: tests/smoke-test.sh "$IMAGE@$DIGEST"
+
+      # The file name is the digest. Matrix jobs cannot each set an output of
+      # their own, so this is how it reaches the publish job.
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Joins both architectures under latest and the date
+  publish:
+    name: Tag and publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Apply the tags
+        run: |
+          args=(-t "$IMAGE:latest" -t "$IMAGE:$(date -u +%Y%m%d)")
+          for digest in $(basename -a /tmp/digests/*); do
+            args+=("$IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect the published image
+        run: docker buildx imagetools inspect "$IMAGE:latest"

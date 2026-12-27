@@ -48,7 +48,7 @@ VRRP_SCRIPT_1_RISE=2
 VRRP_SCRIPT_1_WEIGHT=-60
 
 VRRP_SCRIPT_2_NAME=chk_adguard_dns
-VRRP_SCRIPT_2_SCRIPT=/etc/keepalived/scripts/check-dns-adguard.sh
+VRRP_SCRIPT_2_SCRIPT=/etc/keepalived/scripts/check-dns-adguard.sh 127.0.0.1 5300
 VRRP_SCRIPT_2_INTERVAL=5
 VRRP_SCRIPT_2_TIMEOUT=4
 VRRP_SCRIPT_2_FALL=2

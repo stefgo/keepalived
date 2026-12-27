@@ -187,7 +187,8 @@ VRRP child are running. It does not say whether the host is currently master;
 
 `check` runs every `VRRP_SCRIPT_<n>` once, the way keepalived does: as its
 user, with its timeout (without `TIMEOUT`, keepalived stops a script after one
-interval), and after the same permission check as `enable_script_security`.
+interval), without a shell, and after the same permission check as
+`enable_script_security`.
 Inside the running container, or before the start with the volumes of
 `compose.yaml`:
 
@@ -209,6 +210,15 @@ script that keepalived would disable shows the reason, e.g.
 `insecure, keepalived disables it: /etc/keepalived/scripts is writable by
 others`. The exit code is 0 if every script succeeds, otherwise 1. `check`
 only works with the `VRRP_*` variables, not with a mounted configuration file.
+
+keepalived runs commands without a shell. `&&`, `|`, redirections and `$NAME`
+are passed to the program as plain arguments, which usually makes the check
+fail all the time. `check` and the container log point this out. Use a script
+file or call the shell explicitly:
+
+```sh
+VRRP_SCRIPT_1_SCRIPT=/bin/sh -c 'nc -z 127.0.0.1 389 && nc -z 127.0.0.1 636'
+```
 
 ### Show the current state
 

@@ -1,0 +1,5 @@
+ignored:
+  # The weekly build takes the current keepalived on purpose
+  - DL3018
+  # The health check needs a shell for its pipe
+  - DL3025

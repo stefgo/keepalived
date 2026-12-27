@@ -1,0 +1,48 @@
+# Lints the shell scripts and the Dockerfile and tests the image, without
+# publishing anything. On main, build.yml runs the same test before it tags
+# the image.
+name: Check Code
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Preinstalled on the runner
+      - name: shellcheck
+        run: shellcheck docker/*.sh samples/*.sh tests/*.sh
+
+      - name: hadolint
+        run: docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" hadolint/hadolint < docker/Dockerfile
+
+      - name: compose.yaml
+        run: cp .env.example .env && docker compose config -q
+
+  test:
+    name: Smoke test
+    if: github.ref != 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: docker build --pull -t keepalived:test docker
+
+      - run: tests/smoke-test.sh keepalived:test

@@ -264,7 +264,7 @@ generate_instance() {
   for key in NOTIFY NOTIFY_MASTER NOTIFY_BACKUP NOTIFY_FAULT NOTIFY_STOP; do
     cmd=$(inst "$n" "$key")
     if [ -n "$cmd" ]; then
-      echo "    $(printf '%s' "$key" | tr 'A-Z' 'a-z') \"$cmd\""
+      echo "    $(printf '%s' "$key" | tr '[:upper:]' '[:lower:]') \"$cmd\""
     fi
   done
   echo "}"
@@ -325,6 +325,34 @@ insecure_path() {
 # report NAME RESULT DETAIL
 report() { printf '%-20s %-5s %s\n' "$1" "$2" "$3"; }
 
+# split_command COMMAND -> its words, one per line, split the way keepalived
+# does it: at blanks, with single quotes keeping a word together
+split_command() {
+  printf '%s\n' "$1" | awk -v q="'" '{
+    n = length($0)
+    for (i = 1; i <= n; i++) {
+      c = substr($0, i, 1)
+      if (c == q) { quoted = !quoted; word = 1 }
+      else if (!quoted && (c == " " || c == "\t")) {
+        if (word) print w
+        w = ""; word = 0
+      } else { w = w c; word = 1 }
+    }
+    if (word) print w
+  }'
+}
+
+# needs_shell COMMAND -> true if COMMAND has shell syntax outside single quotes
+needs_shell() {
+  # shellcheck disable=SC2016
+  case "$(printf '%s' "$1" | sed "s/'[^']*'//g")" in
+    *[\&\|\;\<\>\`\$]*) return 0 ;;
+  esac
+  return 1
+}
+
+SHELL_HINT="keepalived runs commands without a shell, so && | ; < > \$ and backquotes have no effect; use /bin/sh -c '...' or a script file"
+
 # check_script N -> runs vrrp_script N once the way keepalived does
 check_script() {
   n=$1
@@ -356,13 +384,23 @@ check_script() {
     return 1
   fi
 
+  # Without a shell of its own, like keepalived: the words of the command
+  # become the arguments as they are
+  set --
+  while IFS= read -r word; do
+    set -- "$@" "$word"
+  done <<EOF
+$(split_command "$cmd")
+EOF
+
   start=$(uptime_cs)
   # The exit code comes as the last line, so the subshell waits for the
   # script itself and its "Terminated" for a killed script lands in the
   # captured output instead of the terminal
   out=$(
     exec 2>&1
-    if timeout "$timeout" su -s /bin/sh "$user" -c "$cmd"; then
+    # shellcheck disable=SC2016
+    if timeout "$timeout" su -s /bin/sh "$user" -c 'exec "$@"' sh "$@"; then
       echo 0
     else
       echo "$?"
@@ -384,6 +422,9 @@ check_script() {
     echo "    \$ $cmd"
     if [ -n "$out" ]; then
       printf '%s\n' "$out" | head -n 5 | sed 's/^/    /'
+    fi
+    if needs_shell "$cmd"; then
+      echo "    $SHELL_HINT"
     fi
     return 1
   fi
@@ -484,6 +525,17 @@ else
   generate > "$CONF"
   chmod 600 "$CONF"
   log "generated $CONF with $INSTANCE_COUNT VRRP instance(s) and $SCRIPT_COUNT vrrp_script(s)"
+  # Only a warning: a host that runs today must not lose its virtual address
+  # with an update of the image
+  if [ "$MODE" != check ]; then
+    i=1
+    while [ "$i" -le "$SCRIPT_COUNT" ]; do
+      if needs_shell "$(script "$i" SCRIPT)"; then
+        log "WARNING: VRRP_SCRIPT_${i}_SCRIPT: $SHELL_HINT"
+      fi
+      i=$((i + 1))
+    done
+  fi
 fi
 
 if ! keepalived --config-test --use-file "$CONF"; then
