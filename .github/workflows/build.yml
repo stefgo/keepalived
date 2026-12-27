@@ -10,9 +10,9 @@ on:
       - docker/**
       - tests/**
       - .github/workflows/build.yml
-  schedule:
-    # Weekly rebuild to pick up Alpine and keepalived updates
-    - cron: "0 3 * * 1"
+  # Every Monday, to pick up Alpine and keepalived updates: started by
+  # rebuild.yml of stefgo/renovate-config, which also reports a failure. Not by a
+  # schedule here, which GitHub disables after 60 days without a commit.
   workflow_dispatch:
 
 # Two runs at once could tag latest in the wrong order
