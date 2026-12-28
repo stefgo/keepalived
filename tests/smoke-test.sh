@@ -30,7 +30,7 @@ fail() {
 }
 
 cleanup() {
-  docker rm -f "$NAME-a" "$NAME-b" >/dev/null 2>&1 || true
+  docker rm -f "$NAME-a" "$NAME-b" "$NAME-dns" >/dev/null 2>&1 || true
   docker network rm "$NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -77,16 +77,28 @@ fi
 grep "no VRRP instance configured" <<< "$output" || fail "unexpected message: $output"
 
 # Every command with the result keepalived gives it. check has to agree; run by
-# a shell, "chain" would succeed.
-names=(true false chain shell quoted)
+# a shell, "chain" would succeed. "pipe" succeeds without checking anything.
+names=(true false chain shell quoted pipe port noport ping wrongopt nopath blanks quotedprog
+  escaped backslash empty)
 commands=(
   "/bin/true"
   "/bin/false"
   "/usr/bin/test 1 = 1 && true"
   "/bin/sh -c 'true && true'"
   "/usr/bin/test 'a  b' = 'a  b'"
+  "/bin/echo x | grep y"
+  "/usr/bin/nc -z -w 1 127.0.0.1 5353"
+  "/usr/bin/nc -z -w 1 127.0.0.1 5354"
+  "/bin/ping -c 1 127.0.0.1"
+  "/usr/bin/test -p /missing"
+  "true"
+  $' /usr/bin/test\t1  =\t1'
+  "'/bin/true'"
+  "/usr/bin/test a\\ b = 'a b'"
+  "/usr/bin/test 'a\\\\b' = a\\\\b"
+  "/usr/bin/test -n ''"
 )
-expected=(GOOD BAD BAD GOOD GOOD)
+expected=(GOOD BAD BAD GOOD GOOD GOOD GOOD BAD GOOD BAD GOOD GOOD GOOD GOOD GOOD BAD)
 
 scripts=()
 for i in "${!names[@]}"; do
@@ -94,8 +106,10 @@ for i in "${!names[@]}"; do
   scripts+=(-e "VRRP_SCRIPT_${n}_NAME=${names[i]}" -e "VRRP_SCRIPT_${n}_SCRIPT=${commands[i]}"
     -e "VRRP_SCRIPT_${n}_INTERVAL=1" -e "VRRP_SCRIPT_${n}_WEIGHT=-1")
 done
-failover=(-e VRRP_SCRIPT_6_NAME=failover -e "VRRP_SCRIPT_6_SCRIPT=/bin/sh -c '! test -e /tmp/fail'"
-  -e VRRP_SCRIPT_6_INTERVAL=1 -e VRRP_SCRIPT_6_FALL=2 -e VRRP_SCRIPT_6_RISE=2 -e VRRP_SCRIPT_6_WEIGHT=-60)
+n=$((${#names[@]} + 1))
+failover=(-e "VRRP_SCRIPT_${n}_NAME=failover" -e "VRRP_SCRIPT_${n}_SCRIPT=/bin/sh -c '! test -e /tmp/fail'"
+  -e "VRRP_SCRIPT_${n}_INTERVAL=1" -e "VRRP_SCRIPT_${n}_FALL=2" -e "VRRP_SCRIPT_${n}_RISE=2"
+  -e "VRRP_SCRIPT_${n}_WEIGHT=-60")
 
 step "Start two nodes"
 docker network create --subnet "$SUBNET.0/24" "$NAME" >/dev/null
@@ -112,6 +126,11 @@ wait_for "node a is healthy" healthy a
 wait_for "node b is healthy" healthy b
 wait_for "node a holds the address" holds_vip a
 wait_for "node b does not" lacks_vip b
+# On both nodes, so that they lose the same priority
+for node in a b; do
+  docker exec -d "$NAME-$node" nc -lk -p 5353 -e /bin/true
+  wait_for "node $node listens on port 5353" docker exec "$NAME-$node" nc -z -w 1 127.0.0.1 5353
+done
 
 step "check and keepalived agree"
 if check=$(docker exec "$NAME-a" entrypoint.sh check 2>&1); then
@@ -124,10 +143,10 @@ for i in "${!names[@]}"; do
   [ "${expected[i]}" = GOOD ] || result=FAIL
   grep -qE "^${names[i]} +$result " <<< "$check" || fail "check does not report ${names[i]} as $result"
 done
-grep -q "without a shell" <<< "$check" || fail "check does not explain the failure of 'chain'"
+[ "$(grep -c "without a shell" <<< "$check")" -eq 2 ] || fail "check has to explain 'chain' and 'pipe', and only them"
 warnings=$(docker logs "$NAME-a" 2>&1 | grep "WARNING: VRRP_SCRIPT_") || fail "no warning in the log"
 echo "$warnings"
-[ "$(wc -l <<< "$warnings")" -eq 1 ] || fail "only VRRP_SCRIPT_3 deserves a warning"
+[ "$(wc -l <<< "$warnings")" -eq 2 ] || fail "only VRRP_SCRIPT_3 and VRRP_SCRIPT_6 deserve a warning"
 
 step "A failing check moves the address, a recovered one moves it back"
 docker exec "$NAME-a" touch /tmp/fail
@@ -152,6 +171,36 @@ docker run --rm -v "$SAMPLES:/samples:ro" --entrypoint /bin/sh "$IMAGE" -c '
   PATH=/stub:$PATH /samples/check-dns-adguard.sh 2>/dev/null
   cat /tmp/args
 ' | grep -F -- "-port=5300 " || fail "the sample asks another port"
+
+# The samples read the output of nslookup, which an Alpine update may change
+step "The DNS samples against a DNS server"
+docker run -d --name "$NAME-dns" --network "$NAME" alpine:3 sh -c '
+  apk add -q --no-cache dnsmasq && exec dnsmasq -k --port=5300 --no-resolv --no-hosts \
+    --address=/example.com/192.0.2.1 \
+    --srv-host=_ldap._tcp.dc._msdcs.example.lan,dc1.example.lan,389
+' >/dev/null
+# sample NAME ARGUMENT... -> runs a sample next to the DNS server
+sample() {
+  local script=$1
+  shift
+  docker run --rm --network "container:$NAME-dns" -v "$SAMPLES:/samples:ro" \
+    --entrypoint "/samples/$script" "$IMAGE" "$@"
+}
+# refused WHAT NAME ARGUMENT... -> the sample has to fail with its own message
+refused() {
+  local what=$1 output
+  shift
+  if output=$(sample "$@" 2>&1); then
+    fail "$1 accepts $what"
+  fi
+  grep -F "${1%.sh}: no " <<< "$output" || fail "$1 on $what: $output"
+}
+wait_for "check-dns-adguard.sh finds a name" sample check-dns-adguard.sh
+wait_for "check-dns-samba.sh finds a domain" sample check-dns-samba.sh example.lan 127.0.0.1 5300
+refused "an unknown name" check-dns-adguard.sh 127.0.0.1 5300 missing.invalid
+refused "a dead port" check-dns-adguard.sh 127.0.0.1 5301
+refused "an unknown domain" check-dns-samba.sh other.lan 127.0.0.1 5300
+refused "a dead port" check-dns-samba.sh example.lan 127.0.0.1 5301
 
 echo
 echo "Smoke test passed."

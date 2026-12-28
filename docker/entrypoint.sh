@@ -326,13 +326,15 @@ insecure_path() {
 report() { printf '%-20s %-5s %s\n' "$1" "$2" "$3"; }
 
 # split_command COMMAND -> its words, one per line, split the way keepalived
-# does it: at blanks, with single quotes keeping a word together
+# does it: at blanks, with single quotes keeping a word together and a
+# backslash taking the next character as it is, inside quotes as well
 split_command() {
   printf '%s\n' "$1" | awk -v q="'" '{
     n = length($0)
     for (i = 1; i <= n; i++) {
       c = substr($0, i, 1)
-      if (c == q) { quoted = !quoted; word = 1 }
+      if (c == "\\" && i < n) { w = w substr($0, ++i, 1); word = 1 }
+      else if (c == q) { quoted = !quoted; word = 1 }
       else if (!quoted && (c == " " || c == "\t")) {
         if (word) print w
         w = ""; word = 0
@@ -351,6 +353,16 @@ needs_shell() {
   return 1
 }
 
+# has_escape COMMAND -> true if a backslash is followed by a letter or digit
+has_escape() {
+  # An escaped backslash does not escape what follows it
+  case "$(printf '%s' "$1" | sed 's/\\\\//g')" in
+    *\\[a-zA-Z0-9]*) return 0 ;;
+  esac
+  return 1
+}
+
+ESCAPE_HINT="keepalived turns \\t, \\n and the like into control characters, which check does not imitate; write \\\\ for a backslash"
 SHELL_HINT="keepalived runs commands without a shell, so && | ; < > \$ and backquotes have no effect; use /bin/sh -c '...' or a script file"
 
 # check_script N -> runs vrrp_script N once the way keepalived does
@@ -364,10 +376,10 @@ check_script() {
   user=$(script "$n" USER "${KEEPALIVED_SCRIPT_USER:-root}")
   user=${user%% *}
 
-  prog=${cmd%% *}
+  prog=$(split_command "$cmd" | sed -n 1p)
   case "$prog" in
     /*) path=$prog ;;
-    *) path=$(command -v "$prog" || true) ;;
+    *) path=$(which "$prog" || true) ;;
   esac
   if [ -z "$path" ] || [ ! -e "$path" ]; then
     report "$name" FAIL "'$prog' does not exist"
@@ -385,22 +397,24 @@ check_script() {
   fi
 
   # Without a shell of its own, like keepalived: the words of the command
-  # become the arguments as they are
+  # become the arguments as they are. The dot in front of each keeps empty
+  # ones at the end, which the command substitution would drop
   set --
   while IFS= read -r word; do
-    set -- "$@" "$word"
+    set -- "$@" "${word#.}"
   done <<EOF
-$(split_command "$cmd")
+$(split_command "$cmd" | sed 's/^/./')
 EOF
 
   start=$(uptime_cs)
   # The exit code comes as the last line, so the subshell waits for the
   # script itself and its "Terminated" for a killed script lands in the
-  # captured output instead of the terminal
+  # captured output instead of the terminal. The "--" keeps su from taking
+  # the options of the command for its own
   out=$(
     exec 2>&1
     # shellcheck disable=SC2016
-    if timeout "$timeout" su -s /bin/sh "$user" -c 'exec "$@"' sh "$@"; then
+    if timeout "$timeout" su -s /bin/sh "$user" -c 'exec "$@"' -- sh "$@"; then
       echo 0
     else
       echo "$?"
@@ -423,11 +437,15 @@ EOF
     if [ -n "$out" ]; then
       printf '%s\n' "$out" | head -n 5 | sed 's/^/    /'
     fi
-    if needs_shell "$cmd"; then
-      echo "    $SHELL_HINT"
-    fi
-    return 1
   fi
+  # Also for a success: "echo x | grep y" always succeeds and checks nothing
+  if needs_shell "$cmd"; then
+    echo "    $SHELL_HINT"
+  fi
+  if has_escape "$cmd"; then
+    printf '    %s\n' "$ESCAPE_HINT"
+  fi
+  [ "$rc" -eq 0 ]
 }
 
 # Runs every vrrp_script once and exits with 1 if one of them fails

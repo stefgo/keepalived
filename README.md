@@ -213,12 +213,16 @@ only works with the `VRRP_*` variables, not with a mounted configuration file.
 
 keepalived runs commands without a shell. `&&`, `|`, redirections and `$NAME`
 are passed to the program as plain arguments, which usually makes the check
-fail all the time. `check` and the container log point this out. Use a script
-file or call the shell explicitly:
+fail all the time, or succeed without checking anything. `check` and the
+container log point this out. Use a script file or call the shell explicitly:
 
 ```sh
 VRRP_SCRIPT_1_SCRIPT=/bin/sh -c 'nc -z 127.0.0.1 389 && nc -z 127.0.0.1 636'
 ```
+
+A backslash takes the next character as it is, inside single quotes as well:
+write `\\` for a backslash. keepalived turns `\t`, `\n` and the like into control
+characters.
 
 ### Show the current state
 
